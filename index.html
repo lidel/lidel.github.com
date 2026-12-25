@@ -22,6 +22,7 @@
             color-scheme: light;
             --bg: #fffff8; --fg: #111; --link-border: #555; --link-hover: #333; --accent: #556688;
             --stain-wash: #8c8676; --stain-ring: #232019;
+            --flake: #9a9484; --snow: #e8e6dc; --snow-shade: #9a9484;
             --ctl-fg: #333; --ctl-bg: #fffff8; --ctl-border: rgba(0,0,0,.18); --ctl-hover: #f0efe4; --ctl-shadow: rgba(0,0,0,.15);
             --squiggle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='5' viewBox='0 0 16 5'%3E%3Cpath d='M0 2.5 Q4 1 8 2.5 T16 2.5' fill='none' stroke='%23a15c2e' stroke-width='1.4'/%3E%3C/svg%3E");
         }
@@ -29,6 +30,7 @@
             color-scheme: dark;
             --bg: #18181a; --fg: #d3ccbc; --link-border: #79756b; --link-hover: #f1e9d7; --accent: #9bafc9;
             --stain-wash: #4d493e; --stain-ring: #8c8676;
+            --flake: #f4f6fa; --snow: #eef1f6; --snow-shade: #a9b4c6;
             --ctl-fg: #d3ccbc; --ctl-bg: #212126; --ctl-border: rgba(255,255,255,.16); --ctl-hover: #2c2c32; --ctl-shadow: rgba(0,0,0,.5);
             --squiggle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='5' viewBox='0 0 16 5'%3E%3Cpath d='M0 2.5 Q4 1 8 2.5 T16 2.5' fill='none' stroke='%23c98a5a' stroke-width='1.4'/%3E%3C/svg%3E");
         }
@@ -38,6 +40,7 @@
         /* full-width strip above the text column; the negative top margin cancels the body padding.
            The height grows with the width so the -3deg tilt (tan 3deg = 0.0524, hence 5.24vw) fits. */
         #ink { display: block; width: 100vw; height: calc(110px + 5.24vw); margin: -1.3125em calc(50% - 50vw) .5em; }
+        #snow { position: fixed; z-index: -1; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
         #page { display: flex; flex-direction: column; flex: 1; transform: rotate(-3deg); transform-origin: 50% 40%; }
         #logo { font-size: 4em; background: transparent url(/avatar.svg) no-repeat 0 0; background-size: 128px 128px; height: 128px; padding-left: 140px; line-height: 128px; transform: rotate(6deg); transform-origin: 64px 50%; cursor: help; }
         p, ul { margin: 0.6em 0; }
@@ -98,6 +101,7 @@
 </defs></svg>
 
 <canvas id="ink" aria-hidden="true"></canvas>
+<canvas id="snow" aria-hidden="true" hidden></canvas>
 
 <div class="theme-switch">
     <button class="theme-toggle" id="bd-theme" type="button" aria-haspopup="true" aria-expanded="false" aria-label="Toggle theme (auto)">
@@ -515,6 +519,302 @@ void main() {
     new IntersectionObserver(function (entries) { onScreen = entries[0].isIntersecting; }).observe(canvas);
     requestAnimationFrame(loop);
 });
+</script>
+
+<!--
+  Snow, in season. Flakes fall behind the text and settle on the note. To see
+  it at any time of year, open the page with ?snow=1
+-->
+<script>
+(function () {
+    var SEASON = { first: 1201, last: 229 };     /* month and day: December to February, every year, in the visitor's time */
+
+    var AREA_PER_FLAKE = 16000;      /* css pixels; about 80 flakes on a laptop */
+    var MAX_FLAKES = 160;
+    var MAX_DPR = 2;
+    var MAX_STEP = 0.05;             /* seconds; a stalled page resumes calmly instead of jumping */
+    var FADE_IN = 1;                 /* seconds for a new flake to appear */
+
+    var COLUMN = 4;                  /* css pixels of the note's top edge per stored height */
+    var MAX_HEIGHT = 12;             /* css pixels of snow at the deepest spot */
+    var FLAKE_DEPTH = 0.15;          /* css pixels a landing flake adds per pixel of its size; a full cap takes a long visit */
+    var SETTLE = 0.6;                /* how fast neighbouring columns even out */
+    var INSET = 3;                   /* css pixels; the note's painted corners are rounded */
+    var SINK = 3;                    /* css pixels the snow reaches into the note; enough to cover its wavy painted edge */
+
+    var today = new Date();
+    var day = (today.getMonth() + 1) * 100 + today.getDate();
+    var inSeason = day >= SEASON.first || day <= SEASON.last;
+    if (!inSeason && new URLSearchParams(location.search).get('snow') !== '1') return;
+
+    var html = document.documentElement;
+    var canvas = document.getElementById('snow');
+    var note = document.querySelector('.note');
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    var width = 0, height = 0;       /* canvas size in css pixels */
+    var flakes = [];
+    var heights = [];                /* snow depth per column, left to right */
+    var limits = [];                 /* the deepest each column can get */
+    var grains = [];
+    var edge = null;                 /* where the note's top edge is on screen */
+    var flakeColour, snowColour, shadeColour;
+    var needsResize = true, needsMeasure = true;
+    var frame = 0, lastFrame = 0;
+    var bumps = [random(0, 6.28), random(0, 6.28), random(0, 6.28)];
+
+    function random(min, max) { return min + Math.random() * (max - min); }
+    function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+
+    function colours() {
+        var style = getComputedStyle(html);
+        flakeColour = style.getPropertyValue('--flake').trim();
+        snowColour = style.getPropertyValue('--snow').trim();
+        shadeColour = style.getPropertyValue('--snow-shade').trim();
+    }
+
+    /* --- the pile --- */
+
+    /* Low waves with a random phase make the surface uneven, and a quarter
+       ellipse rounds it off at both ends. */
+    function limitAt(u, length) {
+        var waves = 0.7 + 0.15 * Math.sin(u * 0.025 + bumps[0]) + 0.1 * Math.sin(u * 0.06 + bumps[1]) + 0.05 * Math.sin(u * 0.13 + bumps[2]);
+        var t = Math.min(1, Math.min(u, length - u) / 18);
+        return MAX_HEIGHT * waves * Math.sqrt(1 - (1 - t) * (1 - t));
+    }
+
+    function makeColumns(length) {
+        var count = Math.max(2, Math.round(length / COLUMN)) + 1;
+        var old = heights;
+        heights = [];
+        limits = [];
+        for (var i = 0; i < count; i++) {
+            var from = old.length ? old[Math.round(i / (count - 1) * (old.length - 1))] : 0;
+            limits.push(limitAt(i / (count - 1) * length, length));
+            heights.push(Math.min(from, limits[i]));
+        }
+        grains = [];
+        for (var g = 0; g < length * 0.8; g++) {
+            grains.push({ u: random(0, length), up: random(-SINK, MAX_HEIGHT), size: random(0.6, 1.2) });
+        }
+    }
+
+    /* The note is tilted, and so is the page around it, so its top edge is
+       found from the centre of its bounding box and the sum of the turns. */
+    function measure() {
+        var matrix = new DOMMatrix();
+        for (var el = note; el; el = el.parentElement) {
+            matrix = new DOMMatrix(getComputedStyle(el).transform).multiply(matrix);
+        }
+        var angle = Math.atan2(matrix.b, matrix.a);
+        var box = note.getBoundingClientRect();
+        var u = INSET - note.offsetWidth / 2;
+        var v = -note.offsetHeight / 2;
+        var length = note.offsetWidth - 2 * INSET;
+
+        if (!edge || edge.length !== length) makeColumns(length);
+        edge = {
+            x: (box.left + box.right) / 2 + u * Math.cos(angle) - v * Math.sin(angle),
+            y: (box.top + box.bottom) / 2 + u * Math.sin(angle) + v * Math.cos(angle),
+            angle: angle,
+            slope: Math.tan(angle),
+            length: length,
+            left: box.left - 2, right: box.right + 2,      /* room for half a flake */
+            onScreen: box.bottom > 0 && box.top < height
+        };
+    }
+
+    function overNote(x) { return edge.onScreen && x > edge.left && x < edge.right; }
+    function columnAt(x) { return clamp(Math.round((x - edge.x) / edge.length * (heights.length - 1)), 0, heights.length - 1); }
+    function surfaceAt(x) { return edge.y + (x - edge.x) * edge.slope - heights[columnAt(x)]; }
+
+    function land(flake) {
+        var centre = columnAt(flake.x);
+        for (var i = Math.max(0, centre - 3); i <= Math.min(heights.length - 1, centre + 3); i++) {
+            var d = i - centre;
+            heights[i] = Math.min(limits[i], heights[i] + FLAKE_DEPTH * flake.size * Math.exp(-d * d / 3));
+        }
+    }
+
+    /* Evens out how full neighbouring columns are, not how deep, so the ends stay round. */
+    function settle(dt) {
+        var last = heights.length - 1;
+        var full = heights.map(function (h, i) { return limits[i] ? h / limits[i] : 0; });
+        for (var i = 1; i < last; i++) {
+            var left = full[Math.max(1, i - 1)], right = full[Math.min(last - 1, i + 1)];
+            heights[i] = limits[i] * (full[i] + SETTLE * dt * (left + right - 2 * full[i]));
+        }
+    }
+
+    function drawPile() {
+        var last = heights.length - 1;
+        var step = edge.length / last;
+
+        ctx.save();
+        ctx.translate(edge.x, edge.y);
+        ctx.rotate(edge.angle);
+
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        for (var i = 1; i < last; i++) {
+            ctx.quadraticCurveTo(i * step, -heights[i], (i + 0.5) * step, -(heights[i] + heights[i + 1]) / 2);
+        }
+        ctx.lineTo(edge.length, 0);
+        for (i = last; i >= 0; i--) ctx.lineTo(i * step, Math.min(SINK, heights[i]));   /* bare spots stay bare */
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = snowColour;
+        ctx.fill();
+
+        ctx.globalAlpha = 0.45;
+        ctx.fillStyle = shadeColour;
+        grains.forEach(function (g) {
+            var h = heights[Math.round(g.u / step)];
+            if (g.u < 8 || g.u > edge.length - 8 || g.up > h - 1.5 || g.up < 1 - h) return;
+            ctx.fillRect(g.u, -g.up, g.size, g.size);
+        });
+        ctx.restore();
+    }
+
+    /* --- the flakes --- */
+
+    /* Near flakes are bigger, brighter and faster than far ones. */
+    function makeFlake() {
+        var depth = Math.random();
+        var corners = [];
+        for (var i = 0; i < 6; i++) corners.push(random(0.75, 1.25));
+        var flake = {
+            size: 1.3 + 1.7 * depth * random(0.7, 1),
+            alpha: 0.45 + 0.5 * depth * random(0.7, 1),
+            fall: 16 + 22 * depth + random(-3, 3),
+            drift: random(-5, 5),
+            sway: random(2, 8),
+            swaySpeed: random(0.3, 0.9),
+            phase: random(0, 6.28),
+            angle: random(0, 6.28),
+            spin: random(-0.6, 0.6),
+            corners: corners
+        };
+        respawn(flake, true);
+        return flake;
+    }
+
+    function respawn(flake, anywhere) {
+        flake.age = 0;
+        flake.x = random(0, width);
+        flake.y = anywhere ? random(0, height) : -4;
+        if (anywhere && overNote(flake.x)) flake.y = random(0, Math.max(0, Math.min(height, surfaceAt(flake.x))));
+    }
+
+    function move(flake, dt) {
+        flake.age += dt;
+        flake.phase += flake.swaySpeed * dt;
+        flake.angle += flake.spin * dt;
+
+        var x = flake.x + (flake.drift + flake.sway * Math.cos(flake.phase)) * dt;
+        var y = flake.y + flake.fall * dt;
+        if (x < -4) x = width + 4;
+        if (x > width + 4) x = -4;
+
+        if (overNote(x) && y >= surfaceAt(x)) {
+            if (!overNote(flake.x)) {
+                /* blown in from the side, under the note: turn back */
+                flake.drift = -flake.drift;
+                flake.phase += Math.PI;
+                x = flake.x;
+            } else if (flake.y <= surfaceAt(flake.x) + 2) {
+                land(flake);
+                return respawn(flake);
+            } else {
+                return respawn(flake, true);     /* the page scrolled and put the note above it */
+            }
+        }
+
+        flake.x = x;
+        flake.y = y;
+        if (y > height + 4) respawn(flake);
+    }
+
+    function drawFlake(flake) {
+        var fade = Math.min(1, flake.y / (height * 0.12), (height - flake.y) / (height * 0.15), flake.age / FADE_IN);
+        if (fade <= 0) return;
+        ctx.globalAlpha = flake.alpha * fade;
+        ctx.beginPath();
+        flake.corners.forEach(function (corner, i) {
+            var a = flake.angle + i / flake.corners.length * 6.2832;
+            var r = corner * flake.size / 2;
+            ctx.lineTo(flake.x + r * Math.cos(a), flake.y + r * Math.sin(a));
+        });
+        ctx.fill();
+    }
+
+    /* --- keeping it running --- */
+
+    function resize() {
+        var dpr = Math.min(MAX_DPR, devicePixelRatio || 1);
+        var oldWidth = width, oldHeight = height;
+        width = canvas.clientWidth;
+        height = canvas.clientHeight;
+        canvas.width = Math.round(width * dpr);
+        canvas.height = Math.round(height * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        flakes.forEach(function (flake) {
+            flake.x *= width / oldWidth;
+            flake.y *= height / oldHeight;
+        });
+    }
+
+    function loop(now) {
+        frame = requestAnimationFrame(loop);
+        var dt = clamp((now - lastFrame) / 1000, 0, MAX_STEP);
+        lastFrame = now;
+
+        /* the only layout reads, and only after something may have moved */
+        if (needsResize) resize();
+        if (needsResize || needsMeasure) measure();
+        if (needsResize) {
+            var count = Math.min(MAX_FLAKES, Math.round(width * height / AREA_PER_FLAKE));
+            flakes.length = Math.min(flakes.length, count);
+            while (flakes.length < count) flakes.push(makeFlake());
+        }
+        needsResize = needsMeasure = false;
+
+        settle(dt);
+        flakes.forEach(function (flake) { move(flake, dt); });
+
+        ctx.clearRect(0, 0, width, height);
+        ctx.fillStyle = flakeColour;
+        flakes.forEach(drawFlake);
+        if (edge.onScreen) drawPile();
+    }
+
+    var reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+    function update() {
+        canvas.hidden = reducedMotion.matches;
+
+        cancelAnimationFrame(frame);
+        if (canvas.hidden || document.hidden) return;
+        needsResize = true;
+        lastFrame = performance.now();
+        frame = requestAnimationFrame(loop);
+    }
+
+    function moved() { needsMeasure = true; }
+
+    reducedMotion.addEventListener('change', update);
+    document.addEventListener('visibilitychange', update);
+    addEventListener('resize', function () { needsResize = true; });
+    addEventListener('scroll', moved, { passive: true });
+    document.fonts.addEventListener('loadingdone', moved);
+    var layout = new ResizeObserver(moved);
+    layout.observe(note);
+    layout.observe(document.getElementById('page'));
+    new MutationObserver(colours).observe(html, { attributes: true, attributeFilter: ['data-theme'] });
+
+    colours();
+    update();
+})();
 </script>
 
 </body>
